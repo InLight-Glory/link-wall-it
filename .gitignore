@@ -8,3 +8,10 @@ config.php
 # Composer files
 composer.lock
 composer.phar
+
+# Runtime data and secrets — never commit these
+/data/*
+!/data/.htaccess
+*.bak
+*.key
+.claude/

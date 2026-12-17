@@ -1,17 +1,28 @@
 <?php
 
 /**
- * !!! SECURITY WARNING !!!
+ * Encryption helpers — password hashing, AES-256-GCM, code-list verification.
  *
- * In a real-world production environment, this secret key should NOT be stored in the source code.
- * It should be loaded from a secure, non-version-controlled location like an environment variable
- * or a configuration file outside the web root (e.g., /etc/link-wall-it/config.php).
- *
- * For the purposes of this self-contained application, it is defined here.
- * If you change this key, all previously encrypted data will be unreadable.
+ * APP_SECRET_KEY is loaded from data/app_secret.key, which must not be committed.
+ * A missing file gets a new random key. Replacing the key makes old ciphertext unreadable.
  */
-define('APP_SECRET_KEY', 'e9a3f2c8b1d4e7f6a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0');
 
+$_app_secret_file = __DIR__ . '/../../data/app_secret.key';
+if (file_exists($_app_secret_file)) {
+    $_app_secret_raw = trim((string) file_get_contents($_app_secret_file));
+    if (!preg_match('/^[a-f0-9]{64}$/i', $_app_secret_raw)) {
+        error_log('[Engine:encryption] Malformed app_secret.key — generating a new key.');
+        $_app_secret_raw = bin2hex(random_bytes(32));
+        @file_put_contents($_app_secret_file, $_app_secret_raw . "\n", LOCK_EX);
+        @chmod($_app_secret_file, 0600);
+    }
+} else {
+    $_app_secret_raw = bin2hex(random_bytes(32));
+    @file_put_contents($_app_secret_file, $_app_secret_raw . "\n", LOCK_EX);
+    @chmod($_app_secret_file, 0600);
+}
+define('APP_SECRET_KEY', $_app_secret_raw);
+unset($_app_secret_file, $_app_secret_raw);
 /**
  * Hashes a password using a strong algorithm.
  *
