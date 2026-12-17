@@ -28,3 +28,11 @@ if ($reloaded_db['settings']['site_title'] === 'Test Title' && $reloaded_db['set
 // Restore
 $db['settings'] = $original_settings;
 save_db($db);
+
+// Favicon code test
+$fav = favicon_html();
+if (strpos($fav, '<link rel="icon"') !== false && strpos($fav, 'data:image/svg+xml') !== false) {
+    echo "Favicon Code: PASS\n";
+} else {
+    echo "Favicon Code: FAIL\n";
+}

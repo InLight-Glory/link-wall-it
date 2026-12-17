@@ -36,6 +36,36 @@ function theme_html_attr(): string {
 }
 
 /**
+ * Emits an inline SVG favicon <link> tag.
+ * Pure code implementation using a data URI; requires no physical favicon file.
+ */
+if (!function_exists('favicon_html')) {
+    function favicon_html(): string {
+        static $tag = null;
+        if ($tag !== null) { return $tag; }
+
+        $svg = "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+            . "%3Cstyle%3E"
+            . ".bg{fill:%232563eb;}"
+            . ".brick{fill:%23ffffff;}"
+            . "@media(prefers-color-scheme:dark){.bg{fill:%233b82f6;}}"
+            . "%3C/style%3E"
+            . "%3Crect class='bg' width='32' height='32' rx='7'/%3E"
+            . "%3Crect class='brick' x='5' y='6' width='10' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='17' y='6' width='10' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='5' y='13.5' width='5.5' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='12.5' y='13.5' width='7' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='21.5' y='13.5' width='5.5' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='5' y='21' width='10' height='5' rx='1.5'/%3E"
+            . "%3Crect class='brick' x='17' y='21' width='10' height='5' rx='1.5'/%3E"
+            . "%3C/svg%3E";
+
+        $tag = '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,' . $svg . '">';
+        return $tag;
+    }
+}
+
+/**
  * Emits a self-contained <script> tag that injects the floating theme picker
  * (top-right palette button) into the body and wires up cookie persistence.
  * Call once per page, anywhere before </body>.
@@ -660,6 +690,9 @@ function update_wall_access(string $id, string $type, $value = null): bool {
             // the carefully-built email list.
             $existing_allowlist = $wall['access_control']['email_allowlist'] ?? [];
             $existing_payment = $wall['access_control']['payment'] ?? ['price' => 0, 'currency' => 'USD'];
+            // Keep the current password hash when the caller asks for type=password but
+            // leaves the value blank ("leave blank to keep current").
+            $existing_password = $wall['access_control']['password'] ?? ['hash' => null, 'salt' => null];
 
             $wall['access_control'] = [
                 'type' => 'public',
@@ -669,11 +702,23 @@ function update_wall_access(string $id, string $type, $value = null): bool {
                 'email_allowlist' => $existing_allowlist,
             ];
 
-            if ($type === 'password' && !empty($value)) {
-                $password_data = hash_password($value);
-                $wall['access_control']['type'] = 'password';
-                $wall['access_control']['password']['hash'] = $password_data['hash'];
-                $wall['access_control']['password']['salt'] = $password_data['salt'];
+            if ($type === 'password') {
+                if (!empty($value)) {
+                    $password_data = hash_password($value);
+                    if (empty($password_data['hash']) || empty($password_data['salt'])) {
+                        return false;
+                    }
+                    $wall['access_control']['type'] = 'password';
+                    $wall['access_control']['password']['hash'] = $password_data['hash'];
+                    $wall['access_control']['password']['salt'] = $password_data['salt'];
+                } elseif (!empty($existing_password['hash']) && !empty($existing_password['salt'])) {
+                    $wall['access_control']['type'] = 'password';
+                    $wall['access_control']['password'] = [
+                        'hash' => $existing_password['hash'],
+                        'salt' => $existing_password['salt'],
+                    ];
+                }
+                // else: no new password and nothing to keep → stays public
             } elseif ($type === 'codelist' && is_array($value) && !empty($value)) {
                 $wall['access_control']['type'] = 'codelist';
                 $hashed_codes = [];
@@ -910,26 +955,243 @@ function update_link(string $id, array $link_data): bool {
 }
 
 /**
+ * True when a stored title/description looks like AES-GCM ciphertext from encrypt_data().
+ */
+function link_field_looks_encrypted(string $value): bool {
+    if ($value === '') { return false; }
+    $decoded = base64_decode($value, true);
+    if ($decoded === false) { return false; }
+    $iv_length = openssl_cipher_iv_length('aes-256-gcm');
+    return strlen($decoded) >= $iv_length + 16;
+}
+
+/**
+ * Remember a wall password in the admin session so the editor can show decrypted titles.
+ */
+function remember_editor_wall_password(string $wall_id, string $password): void {
+    if ($wall_id === '' || $password === '') { return; }
+    if (session_status() !== PHP_SESSION_ACTIVE) { return; }
+    if (!isset($_SESSION['editor_wall_passwords']) || !is_array($_SESSION['editor_wall_passwords'])) {
+        $_SESSION['editor_wall_passwords'] = [];
+    }
+    $_SESSION['editor_wall_passwords'][$wall_id] = $password;
+    // Also mirror into the public unlock slot so wall.php stays in sync for this browser.
+    if (!isset($_SESSION['wall_passwords']) || !is_array($_SESSION['wall_passwords'])) {
+        $_SESSION['wall_passwords'] = [];
+    }
+    $_SESSION['wall_passwords'][$wall_id] = $password;
+}
+
+/**
+ * Wall password known to this admin session (editor reveal or prior public unlock), or null.
+ */
+function get_editor_wall_password(string $wall_id): ?string {
+    if ($wall_id === '' || session_status() !== PHP_SESSION_ACTIVE) { return null; }
+    $pw = $_SESSION['editor_wall_passwords'][$wall_id]
+        ?? $_SESSION['wall_passwords'][$wall_id]
+        ?? null;
+    return (is_string($pw) && $pw !== '') ? $pw : null;
+}
+
+/**
+ * Resolve a link's title/description for admin UI.
+ * Admins see plaintext whenever possible — never the raw ciphertext blob.
+ *
+ * @return array{title:string,description:string,encrypted:bool,revealed:bool}
+ */
+function admin_visible_link_text(array $link, ?array $wall = null): array {
+    $wall = $wall ?? get_wall($link['wall_id'] ?? '');
+    $title = (string)($link['title'] ?? '');
+    $description = (string)($link['description'] ?? '');
+    $is_protected = ($wall['access_control']['type'] ?? '') === 'password';
+    $title_enc = link_field_looks_encrypted($title);
+    $desc_enc = link_field_looks_encrypted($description);
+    $encrypted = $is_protected && ($title_enc || $desc_enc);
+
+    // Plaintext (public walls, or locked walls with unencrypted leftovers) — show as-is.
+    if (!$title_enc && !$desc_enc) {
+        return [
+            'title' => htmlspecialchars_decode($title, ENT_QUOTES),
+            'description' => htmlspecialchars_decode($description, ENT_QUOTES),
+            'encrypted' => false,
+            'revealed' => true,
+        ];
+    }
+
+    $password = get_editor_wall_password((string)($link['wall_id'] ?? ''));
+    if ($password !== null) {
+        if ($title_enc) {
+            $dec = decrypt_data($title, $password);
+            if ($dec !== false) { $title = $dec; }
+            else { $title = '[decrypt failed]'; }
+        } else {
+            $title = htmlspecialchars_decode($title, ENT_QUOTES);
+        }
+        if ($desc_enc) {
+            $dec = decrypt_data($description, $password);
+            $description = ($dec === false) ? '' : $dec;
+        } else {
+            $description = htmlspecialchars_decode($description, ENT_QUOTES);
+        }
+        return [
+            'title' => $title,
+            'description' => $description,
+            'encrypted' => $encrypted,
+            'revealed' => true,
+        ];
+    }
+
+    // Ciphertext present but wall not unlocked in this admin session yet.
+    return [
+        'title' => $title_enc ? '[locked — reveal wall]' : htmlspecialchars_decode($title, ENT_QUOTES),
+        'description' => '',
+        'encrypted' => true,
+        'revealed' => false,
+    ];
+}
+
+/**
+ * Re-encode a link's title/description for a different wall's access model.
+ *
+ * Password walls store AES-GCM ciphertext; other walls store htmlspecialchars plaintext.
+ * Crossing that boundary (or changing password) requires the relevant wall password(s).
+ *
+ * @param array  $link
+ * @param array  $source_wall
+ * @param array  $target_wall
+ * @param string $source_password Password for the source wall (when source is password-protected).
+ * @param string $target_password Password for the target wall (when target is password-protected).
+ * @return array{title:string,description:string}
+ * @throws Exception When a required password is missing/wrong or crypto fails.
+ */
+function retarget_link_text_for_wall(
+    array $link,
+    array $source_wall,
+    array $target_wall,
+    string $source_password = '',
+    string $target_password = ''
+): array {
+    $src_protected = ($source_wall['access_control']['type'] ?? '') === 'password';
+    $tgt_protected = ($target_wall['access_control']['type'] ?? '') === 'password';
+
+    // Locked → locked: one password may unlock both walls when they share it.
+    if ($src_protected && $tgt_protected) {
+        if ($source_password === '' && $target_password !== '') {
+            $source_password = $target_password;
+        } elseif ($target_password === '' && $source_password !== '') {
+            $target_password = $source_password;
+        }
+    }
+
+    $title = (string)($link['title'] ?? '');
+    $description = (string)($link['description'] ?? '');
+
+    // --- Decrypt / normalize to plaintext ---------------------------------
+    if ($src_protected) {
+        $src_hash = $source_wall['access_control']['password']['hash'] ?? null;
+        $src_salt = $source_wall['access_control']['password']['salt'] ?? null;
+        $needs_decrypt = link_field_looks_encrypted($title) || link_field_looks_encrypted($description);
+
+        if ($needs_decrypt) {
+            if ($source_password === '') {
+                throw new Exception('Source wall password is required to decrypt link text.');
+            }
+            if (!$src_hash || !$src_salt || !verify_password($source_password, $src_hash, $src_salt)) {
+                throw new Exception('Incorrect source wall password.');
+            }
+            if (link_field_looks_encrypted($title)) {
+                $dec = decrypt_data($title, $source_password);
+                if ($dec === false) {
+                    throw new Exception('Could not decrypt link title with the source wall password.');
+                }
+                $title = $dec;
+            }
+            if (link_field_looks_encrypted($description)) {
+                $dec = decrypt_data($description, $source_password);
+                if ($dec === false) {
+                    throw new Exception('Could not decrypt link description with the source wall password.');
+                }
+                $description = $dec;
+            }
+        }
+        // Else: plaintext already on a locked wall (e.g. a prior bad move) — keep as-is.
+    } else {
+        // Public / non-password walls store htmlspecialchars'd text.
+        $title = htmlspecialchars_decode($title, ENT_QUOTES);
+        $description = htmlspecialchars_decode($description, ENT_QUOTES);
+    }
+
+    // Same password on both locked walls → ciphertext already valid; skip re-encrypt
+    // when both sides are protected and the caller gave one password that unlocks both
+    // AND fields are still ciphertext. Handled below by encrypting with target password
+    // after we already have plaintext (safe, slightly more work).
+
+    // --- Encode for target -----------------------------------------------
+    if ($tgt_protected) {
+        $tgt_hash = $target_wall['access_control']['password']['hash'] ?? null;
+        $tgt_salt = $target_wall['access_control']['password']['salt'] ?? null;
+        if ($target_password === '') {
+            throw new Exception('Target wall password is required to encrypt link text.');
+        }
+        if (!$tgt_hash || !$tgt_salt || !verify_password($target_password, $tgt_hash, $tgt_salt)) {
+            throw new Exception('Incorrect target wall password.');
+        }
+        $enc_title = encrypt_data($title, $target_password);
+        $enc_desc = encrypt_data($description, $target_password);
+        if ($enc_title === false) {
+            throw new Exception('Failed to encrypt link title for the target wall.');
+        }
+        return [
+            'title' => $enc_title,
+            'description' => $enc_desc === false ? '' : $enc_desc,
+        ];
+    }
+
+    return [
+        'title' => htmlspecialchars($title, ENT_QUOTES, 'UTF-8'),
+        'description' => htmlspecialchars($description, ENT_QUOTES, 'UTF-8'),
+    ];
+}
+
+/**
  * Moves a set of links to a different wall (mutates wall_id in place).
  * Returns the number of links actually moved (silently ignores unknown ids).
  *
- * Note: title/description ciphertext is NOT re-encrypted. If the source wall was
- * password-protected, the moved link's stored text remains encrypted with the
- * SOURCE password — it won't decrypt on the target. Caller should warn admins.
+ * When source/target access models differ (password vs not), pass passwords via
+ * $options = ['source_password' => '...', 'target_password' => '...'] so titles
+ * and descriptions are re-encrypted correctly. Throws Exception if required
+ * passwords are missing/wrong.
  */
-function move_links_to_wall(array $link_ids, string $target_wall_id): int {
+function move_links_to_wall(array $link_ids, string $target_wall_id, array $options = []): int {
     if (empty($link_ids)) { return 0; }
-    if (!get_wall($target_wall_id)) { return 0; }
+    $target_wall = get_wall($target_wall_id);
+    if (!$target_wall) { return 0; }
+
+    $source_password = (string)($options['source_password'] ?? '');
+    $target_password = (string)($options['target_password'] ?? '');
 
     $db = get_db();
     $moved = 0;
     foreach ($db['links'] as &$link) {
-        if (in_array($link['id'], $link_ids, true)) {
-            if ($link['wall_id'] !== $target_wall_id) {
-                $link['wall_id'] = $target_wall_id;
-                $moved++;
-            }
+        if (!in_array($link['id'], $link_ids, true)) { continue; }
+        if ($link['wall_id'] === $target_wall_id) { continue; }
+
+        $source_wall = get_wall($link['wall_id']);
+        if (!$source_wall) {
+            throw new Exception('Source wall not found for link ' . $link['id'] . '.');
         }
+
+        $fields = retarget_link_text_for_wall(
+            $link,
+            $source_wall,
+            $target_wall,
+            $source_password,
+            $target_password
+        );
+        $link['title'] = $fields['title'];
+        $link['description'] = $fields['description'];
+        $link['wall_id'] = $target_wall_id;
+        $moved++;
     }
     unset($link);
     if ($moved > 0) { save_db($db); }
@@ -937,19 +1199,20 @@ function move_links_to_wall(array $link_ids, string $target_wall_id): int {
 }
 
 /**
- * Duplicates a set of links onto a target wall. Each duplicate gets a fresh `l_*` id
- * and keeps the same title/url/description/image as the original. Returns the count
- * of links actually duplicated.
+ * Duplicates a set of links onto a target wall. Each duplicate gets a fresh `l_*` id.
+ * Returns the count of links actually duplicated.
  *
- * Same encryption caveat as move_links_to_wall — ciphertext is copied verbatim.
- *
- * The duplicates point at the SAME image file path as the originals; we don't copy
- * the underlying file. If you later need to deduplicate images, do it as a separate
- * pass.
+ * Pass $options['source_password'] / $options['target_password'] when crossing
+ * password-protection boundaries so title/description stay readable.
+ * Image paths are shared (not copied on disk).
  */
-function duplicate_links_to_wall(array $link_ids, string $target_wall_id): int {
+function duplicate_links_to_wall(array $link_ids, string $target_wall_id, array $options = []): int {
     if (empty($link_ids)) { return 0; }
-    if (!get_wall($target_wall_id)) { return 0; }
+    $target_wall = get_wall($target_wall_id);
+    if (!$target_wall) { return 0; }
+
+    $source_password = (string)($options['source_password'] ?? '');
+    $target_password = (string)($options['target_password'] ?? '');
 
     $db = get_db();
     $original_count = count($db['links']);
@@ -959,8 +1222,21 @@ function duplicate_links_to_wall(array $link_ids, string $target_wall_id): int {
     for ($i = 0; $i < $original_count; $i++) {
         if (!in_array($db['links'][$i]['id'], $link_ids, true)) { continue; }
         $copy = $db['links'][$i];
+        $source_wall = get_wall($copy['wall_id']);
+        if (!$source_wall) {
+            throw new Exception('Source wall not found for link ' . $copy['id'] . '.');
+        }
+        $fields = retarget_link_text_for_wall(
+            $copy,
+            $source_wall,
+            $target_wall,
+            $source_password,
+            $target_password
+        );
         $copy['id'] = 'l_' . uniqid('', true);
         $copy['wall_id'] = $target_wall_id;
+        $copy['title'] = $fields['title'];
+        $copy['description'] = $fields['description'];
         $db['links'][] = $copy;
         $duplicated++;
     }

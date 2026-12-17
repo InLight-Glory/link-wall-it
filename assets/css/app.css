@@ -697,6 +697,19 @@ input[type="file"] {
 .tree__link-row.drop-above  { border-top-color: var(--color-link); }
 .tree__link-row.drop-below  { border-bottom-color: var(--color-link); }
 
+/* Cross-wall drop target highlight */
+.tree__wall.is-drop-target > summary .tree__row {
+  background: color-mix(in srgb, var(--color-link) 12%, transparent);
+  outline: 1px dashed var(--color-link);
+  outline-offset: -1px;
+}
+.tree__wall-links.is-drop-target {
+  background: color-mix(in srgb, var(--color-link) 8%, transparent);
+  border-radius: var(--radius);
+  box-shadow: inset 0 0 0 1px var(--color-link);
+  min-height: 36px;
+}
+
 /* Toolbar (above tree) */
 .tree-toolbar {
   display: flex;
