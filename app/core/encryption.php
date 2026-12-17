@@ -3,32 +3,38 @@
 /**
  * Encryption helpers — password hashing, AES-256-GCM, code-list verification.
  *
- * APP_SECRET_KEY is loaded from data/app_secret.key (gitignored).
- * On first run the legacy default is written there so existing encrypted data
- * stays readable.  New installs should replace the key file content with a
- * unique 64-hex-char secret BEFORE creating any encrypted walls.
+ * APP_SECRET_KEY is loaded from data/app_secret.key, which is gitignored.
+ * A missing file gets a new random key. Do not commit that file.
+ * Replacing the key makes previously encrypted wall text unreadable.
  */
 
 // --- APP_SECRET_KEY bootstrap ------------------------------------------------
 $_app_secret_file = __DIR__ . '/../../data/app_secret.key';
-$_app_secret_legacy = 'e9a3f2c8b1d4e7f6a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0';
+
+if (!function_exists('lwi_random_app_secret')) {
+    function lwi_random_app_secret(): string {
+        return bin2hex(random_bytes(32));
+    }
+}
 
 if (file_exists($_app_secret_file)) {
-    $_app_secret_raw = trim(file_get_contents($_app_secret_file));
+    $_app_secret_raw = trim((string) file_get_contents($_app_secret_file));
     if (preg_match('/^[a-f0-9]{64}$/i', $_app_secret_raw)) {
         define('APP_SECRET_KEY', $_app_secret_raw);
     } else {
-        error_log('[Engine:encryption] Malformed app_secret.key — falling back to legacy key.');
-        define('APP_SECRET_KEY', $_app_secret_legacy);
+        error_log('[Engine:encryption] Malformed app_secret.key — generating a new key. Existing ciphertext will not decrypt.');
+        $_app_secret_raw = lwi_random_app_secret();
+        define('APP_SECRET_KEY', $_app_secret_raw);
+        @file_put_contents($_app_secret_file, $_app_secret_raw . "\n", LOCK_EX);
+        @chmod($_app_secret_file, 0600);
     }
 } else {
-    // First run: persist the legacy key so the file exists going forward.
-    // Operators should replace this with a unique value for new installs.
-    define('APP_SECRET_KEY', $_app_secret_legacy);
-    @file_put_contents($_app_secret_file, $_app_secret_legacy . "\n", LOCK_EX);
+    $_app_secret_raw = lwi_random_app_secret();
+    define('APP_SECRET_KEY', $_app_secret_raw);
+    @file_put_contents($_app_secret_file, $_app_secret_raw . "\n", LOCK_EX);
     @chmod($_app_secret_file, 0600);
 }
-unset($_app_secret_file, $_app_secret_raw, $_app_secret_legacy);
+unset($_app_secret_file, $_app_secret_raw);
 
 /**
  * Hashes a password using a strong algorithm.
@@ -38,12 +44,21 @@ unset($_app_secret_file, $_app_secret_raw, $_app_secret_legacy);
  */
 function hash_password(string $password): array {
     $salt = random_bytes(16);
-    // We add the salt to the password before hashing to further mitigate rainbow table attacks,
-    // even though password_hash with a modern algo handles salting internally. This is a choice.
-    $hash = password_hash($password . bin2hex($salt), PASSWORD_ARGON2ID);
+    $saltHex = bin2hex($salt);
+    // Extra app salt is concatenated before hashing. password_hash still embeds its own
+    // salt in the returned string; verify_password must use the same concatenation.
+    $algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_DEFAULT;
+    $hash = password_hash($password . $saltHex, $algo);
+    if ($hash === false || $hash === null || $hash === '') {
+        // Last-resort fallback if the preferred algo isn't available on this PHP build.
+        $hash = password_hash($password . $saltHex, PASSWORD_DEFAULT);
+    }
+    if ($hash === false || $hash === null || $hash === '') {
+        throw new Exception('Failed to hash password on this server.');
+    }
     return [
         'hash' => $hash,
-        'salt' => bin2hex($salt)
+        'salt' => $saltHex,
     ];
 }
 
@@ -56,6 +71,9 @@ function hash_password(string $password): array {
  * @return bool True if the password is correct, false otherwise.
  */
 function verify_password(string $password, string $hash, string $saltHex): bool {
+    if ($password === '' || $hash === '' || $saltHex === '') {
+        return false;
+    }
     return password_verify($password . $saltHex, $hash);
 }
 

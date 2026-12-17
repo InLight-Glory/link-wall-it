@@ -5,11 +5,17 @@ config.php
 # Dependencies
 /vendor/
 
-# Data
-data/database.json
-data/installed.lock
-data/install_secret
-data/app_secret.key
+# Runtime data — database, secrets, and install state must never be committed.
+# data/.htaccess stays tracked so the directory stays web-denied.
+/data/*
+!/data/.htaccess
+
+# Backups and key material
+*.bak
+*.key
+
+# Local agent/worktree copies (can contain a database snapshot)
+.claude/
 
 # Misc
 tree.txt
